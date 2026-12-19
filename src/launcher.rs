@@ -106,10 +106,18 @@ pub fn bundled_candidates(exe_dir: Option<&Path>, appdir: Option<&Path>) -> Vec<
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn bundled_game_dir() -> Option<PathBuf> {
+    let exe = exe_dir();
     let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
-    bundled_candidates(exe_dir().as_deref(), appdir.as_deref())
-        .into_iter()
-        .find(|d| is_game_dir(d))
+    let mut dirs = bundled_candidates(exe.as_deref(), appdir.as_deref());
+    // macOS `.app` bundle layout: `Touhou 8.app/Contents/Resources/game`.
+    #[cfg(target_os = "macos")]
+    if let Some(res) = exe
+        .as_deref()
+        .and_then(|d| d.parent().map(|c| c.join("Resources/game")))
+    {
+        dirs.push(res);
+    }
+    dirs.into_iter().find(|d| is_game_dir(d))
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

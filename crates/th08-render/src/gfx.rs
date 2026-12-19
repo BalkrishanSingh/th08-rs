@@ -69,6 +69,8 @@ struct Provenance {
     w: u32,
     h: u32,
     scale: u32,
+    // Scale of `rgba` (1 for vanilla textures; 2..=MAX_RENDER_SCALE for HD pack overrides).
+    base_scale: u32,
     format: wgpu::TextureFormat,
     // `ResCmd::Create` / decoded `CreateImage` pixels; None = screen capture target, which comes back black until captured again.
     rgba: Option<Arc<[u8]>>,
@@ -133,81 +135,127 @@ fn decode_image(bytes: &[u8], w: u32, h: u32) -> Arc<[u8]> {
     }
 }
 
-// A presentation-pack image override: decoded and scaled to the vanilla `w` × `h` (HD
-// overrides keep the logical size and UVs); undecodable → transparent like `decode_image`.
-fn decode_fitted(bytes: &[u8], w: u32, h: u32) -> Arc<[u8]> {
+// Integer HD override multiplier (1..=MAX_RENDER_SCALE) when `iw × ih` matches `w × h`'s aspect ratio.
+fn hd_scale(iw: u32, ih: u32, w: u32, h: u32) -> Option<u32> {
+    if w == 0 || h == 0 || iw < w || u64::from(iw) * u64::from(h) != u64::from(ih) * u64::from(w) {
+        return None;
+    }
+    Some((iw / w).clamp(1, MAX_RENDER_SCALE))
+}
+
+// Keep exact integer HD sizes (up to `MAX_RENDER_SCALE`) or resize aspect-matching sheets down to `hd_scale`.
+fn fit_hd_rgba(rgba: image::RgbaImage, w: u32, h: u32) -> Result<(Vec<u8>, u32), image::RgbaImage> {
+    let (iw, ih) = rgba.dimensions();
+    let Some(k) = hd_scale(iw, ih, w, h) else {
+        return Err(rgba);
+    };
+    if (iw, ih) == (w * k, h * k) {
+        return Ok((rgba.into_raw(), k));
+    }
+    let fitted =
+        image::imageops::resize(&rgba, w * k, h * k, image::imageops::FilterType::CatmullRom);
+    Ok((fitted.into_raw(), k))
+}
+
+// A presentation-pack image override: keeps integer HD sizes up to `MAX_RENDER_SCALE` (logical size and UVs stay
+// vanilla); non-matching sizes are resized to vanilla `w × h`. Undecodable → transparent 1×.
+fn decode_fitted(bytes: &[u8], w: u32, h: u32) -> (Arc<[u8]>, u32) {
     match image::load_from_memory(bytes) {
-        Ok(img) if (img.width(), img.height()) == (w, h) => Arc::from(img.to_rgba8().into_raw()),
-        Ok(img) => {
-            let fitted = image::imageops::resize(
-                &img.to_rgba8(),
-                w,
-                h,
-                image::imageops::FilterType::Triangle,
-            );
-            Arc::from(fitted.into_raw())
+        Ok(img) if (img.width(), img.height()) == (w, h) => {
+            (Arc::from(img.to_rgba8().into_raw()), 1)
         }
+        Ok(img) => match fit_hd_rgba(img.to_rgba8(), w, h) {
+            Ok((raw, k)) => (Arc::from(raw), k),
+            Err(rgba) => {
+                let fitted =
+                    image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle);
+                (Arc::from(fitted.into_raw()), 1)
+            }
+        },
         Err(e) => {
             log::warn!("pack image decode failed: {e}");
-            Arc::from(vec![0; 4 * w as usize * h as usize])
+            (Arc::from(vec![0; 4 * w as usize * h as usize]), 1)
         }
     }
 }
 
-// `ResCmd::CreateAnmOver`: the pack image at the THTX size `w` × `h` (same size, or the same aspect at
-// a larger size → scaled; any other size is a partial sheet placed 1:1 at the top left), then per sprite rect: a
-// rect with no visible pixel in the image keeps `base`. Undecodable → `base`.
-fn decode_over(bytes: &[u8], base: &Arc<[u8]>, rects: &[[u32; 4]], w: u32, h: u32) -> Arc<[u8]> {
+// `ResCmd::CreateAnmOver`: keeps HD pack sheets at `k × (w, h)` (`k` in 2..=MAX_RENDER_SCALE) when aspect matches;
+// any other size is a partial sheet placed 1:1 at the top left. Per sprite rect, empty alpha keeps `base` (scaled to `k`).
+fn decode_over(
+    bytes: &[u8],
+    base: &Arc<[u8]>,
+    rects: &[[u32; 4]],
+    w: u32,
+    h: u32,
+) -> (Arc<[u8]>, u32) {
     let img = match image::load_from_memory(bytes) {
         Ok(img) => img.to_rgba8(),
         Err(e) => {
             log::warn!("pack image decode failed: {e}");
-            return base.clone();
+            return (base.clone(), 1);
         }
     };
     let (iw, ih) = img.dimensions();
-    let over: Vec<u8> = if (iw, ih) == (w, h) {
-        img.into_raw()
-    } else if iw >= w && u64::from(iw) * u64::from(h) == u64::from(ih) * u64::from(w) {
-        image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle).into_raw()
+    let (mut out, scale): (Vec<u8>, u32) = if (iw, ih) == (w, h) {
+        (img.into_raw(), 1)
     } else {
-        log::info!("pack image {iw}x{ih} placed 1:1 on a {w}x{h} texture");
-        let mut v = vec![0; 4 * w as usize * h as usize];
-        let (cw, ch) = (iw.min(w) as usize * 4, ih.min(h) as usize);
-        for y in 0..ch {
-            let src = y * iw as usize * 4;
-            let dst = y * w as usize * 4;
-            v[dst..dst + cw].copy_from_slice(&img.as_raw()[src..src + cw]);
+        match fit_hd_rgba(img, w, h) {
+            Ok(pair) => pair,
+            Err(img) => {
+                log::info!("pack image {iw}x{ih} placed 1:1 on a {w}x{h} texture");
+                let mut v = vec![0; 4 * w as usize * h as usize];
+                let (cw, ch) = (iw.min(w) as usize * 4, ih.min(h) as usize);
+                for y in 0..ch {
+                    let src = y * iw as usize * 4;
+                    let dst = y * w as usize * 4;
+                    v[dst..dst + cw].copy_from_slice(&img.as_raw()[src..src + cw]);
+                }
+                (v, 1)
+            }
         }
-        v
     };
-    if base.len() != over.len() {
-        return Arc::from(over);
+    let expected_base = 4 * w as usize * h as usize;
+    if base.len() != expected_base {
+        return (Arc::from(out), scale);
     }
-    let row = w as usize * 4;
-    let span = |r: &[u32; 4], y: u32| {
-        let o = (r[1] + y) as usize * row + r[0] as usize * 4;
-        o..o + r[2] as usize * 4
-    };
-    let mut out = over.clone();
-    for r in rects {
-        if r[0] + r[2] > w || r[1] + r[3] > h {
-            continue;
-        }
-        let empty = (0..r[3]).all(|y| {
-            over[span(r, y)]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|p| p[3] == 0)
-        });
-        if empty {
-            for y in 0..r[3] {
-                out[span(r, y)].copy_from_slice(&base[span(r, y)]);
+    let sw = (w * scale) as usize;
+    let base_row = w as usize * 4;
+    let out_row = sw * 4;
+    let empty_rects: Vec<[u32; 4]> = rects
+        .iter()
+        .copied()
+        .filter(|r| r[0] + r[2] <= w && r[1] + r[3] <= h)
+        .filter(|r| {
+            let (rx, ry, rw, rh) = (r[0] * scale, r[1] * scale, r[2] * scale, r[3] * scale);
+            (0..rh).all(|y| {
+                let o = (ry + y) as usize * out_row + rx as usize * 4;
+                out[o..o + rw as usize * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| p[3] == 0)
+            })
+        })
+        .collect();
+    for r in empty_rects {
+        let (rx, ry, rw, rh) = (r[0] * scale, r[1] * scale, r[2] * scale, r[3] * scale);
+        for y in 0..rh {
+            let sy = (y / scale) as usize;
+            let dst_o = (ry + y) as usize * out_row + rx as usize * 4;
+            let src_o = (r[1] as usize + sy) * base_row + r[0] as usize * 4;
+            if scale == 1 {
+                out[dst_o..dst_o + rw as usize * 4]
+                    .copy_from_slice(&base[src_o..src_o + r[2] as usize * 4]);
+            } else {
+                for x in 0..rw as usize {
+                    let sx = x / scale as usize;
+                    out[dst_o + x * 4..dst_o + x * 4 + 4]
+                        .copy_from_slice(&base[src_o + sx * 4..src_o + sx * 4 + 4]);
+                }
             }
         }
     }
-    Arc::from(out)
+    (Arc::from(out), scale)
 }
 
 // True when rect `inner` lies inside `outer` (both `[x, y, w, h]`).
@@ -422,7 +470,7 @@ impl Default for RenderScale {
     }
 }
 
-pub const MAX_RENDER_SCALE: u32 = 3;
+pub const MAX_RENDER_SCALE: u32 = 4;
 
 // Device-bound objects that do not depend on core state: made by `build` and again by `rebuild`.
 struct Gpu {
@@ -1235,8 +1283,9 @@ impl Gfx {
         if let Some(f) = caps.formats.iter().find(|f| want.contains(f)) {
             config.format = *f;
         }
-        // One queued frame: a full FIFO queue would add up to two refreshes of latency.
-        config.desired_maximum_frame_latency = 1;
+        // One queued frame on non-macOS; on Metal `lat = 1` sets `maximumDrawableCount = 2`, which locks
+        // fullscreen into a 30 Hz `nextDrawable` stall. `lat = 2` uses Metal's default 3 drawables.
+        config.desired_maximum_frame_latency = if cfg!(target_os = "macos") { 2 } else { 1 };
         config.present_mode = if vsync {
             wgpu::PresentMode::AutoVsync
         } else {
@@ -1412,7 +1461,7 @@ impl Gfx {
             let rgba = p
                 .rgba
                 .as_deref()
-                .map(|b| resample_rgba(b, [p.w, p.h], 1, p.scale));
+                .map(|b| resample_rgba(b, [p.w, p.h], p.base_scale, p.scale));
             let mut t = self.gpu.upload(
                 &self.device,
                 &self.queue,
@@ -1427,40 +1476,44 @@ impl Gfx {
         let mut enc = encoder(&self.device);
         let prov = std::mem::take(&mut self.prov);
         for (i, p) in prov.iter().enumerate() {
-            let Some(p) = p else {
-                continue;
-            };
-            for e in &p.edits {
-                match *e {
-                    Edit::Write {
-                        at,
-                        size,
-                        scale,
-                        ref rgba,
-                    } => {
-                        if let Some(dst) = &self.textures[i] {
-                            let px = resample_rgba(rgba, size, scale, dst.scale);
-                            let s = dst.scale;
-                            write_region(
-                                &self.queue,
-                                &dst.tex,
-                                at.map(|v| v * s),
-                                size.map(|v| v * s),
-                                &px,
-                            );
-                        }
-                    }
-                    Edit::Copy {
-                        src,
-                        from,
-                        to,
-                        size,
-                    } => self.copy_scaled(&mut enc, src, from, TexId(i as u32), to, size),
-                }
+            if let Some(p) = p {
+                self.replay_slot_edits(&mut enc, i, &p.edits);
             }
         }
         self.prov = prov;
         self.queue.submit([enc.finish()]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replay_slot_edits(&mut self, enc: &mut wgpu::CommandEncoder, i: usize, edits: &[Edit]) {
+        for e in edits {
+            match *e {
+                Edit::Write {
+                    at,
+                    size,
+                    scale,
+                    ref rgba,
+                } => {
+                    if let Some(dst) = &self.textures[i] {
+                        let px = resample_rgba(rgba, size, scale, dst.scale);
+                        let s = dst.scale;
+                        write_region(
+                            &self.queue,
+                            &dst.tex,
+                            at.map(|v| v * s),
+                            size.map(|v| v * s),
+                            &px,
+                        );
+                    }
+                }
+                Edit::Copy {
+                    src,
+                    from,
+                    to,
+                    size,
+                } => self.copy_scaled(enc, src, from, TexId(i as u32), to, size),
+            }
+        }
     }
 
     // Port display setting `vsync`, changed by the launcher screen after the surface exists.
@@ -1667,18 +1720,35 @@ impl Gfx {
         rgba: Option<&Arc<[u8]>>,
         format: wgpu::TextureFormat,
     ) {
+        self.create_texture_fmt_scaled(id, width, height, 1, rgba, format);
+    }
+
+    fn create_texture_fmt_scaled(
+        &mut self,
+        id: TexId,
+        width: u32,
+        height: u32,
+        scale: u32,
+        rgba: Option<&Arc<[u8]>>,
+        format: wgpu::TextureFormat,
+    ) {
+        // Never upload finer than the active frame scale (avoids sampling gaps at 1×).
+        let upload_scale = self.scale.min(scale);
+        let upload_bytes =
+            rgba.map(|b| resample_rgba(&b[..], [width, height], scale, upload_scale));
         let t = self.gpu.upload(
             &self.device,
             &self.queue,
             [width, height],
-            1,
-            rgba.map(|b| &b[..]),
+            upload_scale,
+            upload_bytes.as_deref(),
             format,
         );
         let p = Provenance {
             w: width,
             h: height,
-            scale: 1,
+            scale: upload_scale,
+            base_scale: scale,
             format,
             // The web never rebuilds (`recover_if_lost`): no second copy of the pixels there.
             rgba: rgba.filter(|_| cfg!(not(target_arch = "wasm32"))).cloned(),
@@ -2480,21 +2550,70 @@ impl Gfx {
         }
     }
 
-    // Slots made at another scale after a change to `k`: text is rasterised again, and anything finer than the frame
-    // is reduced now (a sprite would sample it with gaps). Coarser captures stay: their detail no longer exists.
+    // Slots made at another scale after a change to `k`: text is rasterised again; HD pack sheets keep their
+    // base scale when `k >= base_scale` and only downsample below it. Coarser captures stay: their detail no longer exists.
+    // Two passes ensure `Edit::Copy` reads source slots at their new scale, not the old one.
     fn rescale_slots(&mut self, k: u32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut pending_edits: Vec<(usize, Vec<Edit>)> = Vec::new();
+        let mut pending_texts = Vec::new();
         for i in 0..self.textures.len() {
             let Some(scale) = self.textures[i].as_ref().map(|t| t.scale) else {
                 continue;
             };
             let id = TexId(i as u32);
-            let texts = self.prov[i]
+            let (texts, base_scale) = self.prov[i]
                 .as_ref()
-                .map_or(Vec::new(), |p| p.texts.clone());
-            if scale > k || !texts.is_empty() {
+                .map_or((Vec::new(), 1), |p| (p.texts.clone(), p.base_scale));
+            if base_scale > 1 {
+                let want = k.min(base_scale);
+                if want > scale {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(p) = self.prov[i].as_mut()
+                        && let Some(rgba) = p.rgba.as_deref()
+                    {
+                        let res = resample_rgba(rgba, [p.w, p.h], p.base_scale, want);
+                        let mut t = self.gpu.upload(
+                            &self.device,
+                            &self.queue,
+                            [p.w, p.h],
+                            want,
+                            Some(&res),
+                            p.format,
+                        );
+                        t.label = self.textures[i].take().and_then(|old| old.label);
+                        self.textures[i] = Some(t);
+                        p.scale = want;
+                        let edits = std::mem::take(&mut p.edits);
+                        if !edits.is_empty() {
+                            pending_edits.push((i, edits));
+                        }
+                    }
+                } else if want < scale || !texts.is_empty() {
+                    self.rescale_texture(id, want);
+                }
+            } else if scale > k || !texts.is_empty() {
                 self.rescale_texture(id, k);
             }
-            for t in &texts {
+            if !texts.is_empty() {
+                pending_texts.push(texts);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !pending_edits.is_empty() {
+            let mut enc = encoder(&self.device);
+            for (i, edits) in &pending_edits {
+                self.replay_slot_edits(&mut enc, *i, edits);
+            }
+            self.queue.submit([enc.finish()]);
+            for (i, edits) in pending_edits {
+                if let Some(p) = self.prov[i].as_mut() {
+                    p.edits = edits;
+                }
+            }
+        }
+        for texts in &pending_texts {
+            for t in texts {
                 self.raster_text(t);
             }
         }
@@ -2871,12 +2990,19 @@ impl Gfx {
                 h,
                 fit,
             } => {
-                let rgba = if *fit {
+                let (rgba, scale) = if *fit {
                     decode_fitted(bytes, *w, *h)
                 } else {
-                    decode_image(bytes, *w, *h)
+                    (decode_image(bytes, *w, *h), 1)
                 };
-                self.create_texture_fmt(*id, *w, *h, Some(&rgba), wgpu::TextureFormat::Rgba8Unorm);
+                self.create_texture_fmt_scaled(
+                    *id,
+                    *w,
+                    *h,
+                    scale,
+                    Some(&rgba),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
             }
             ResCmd::CreateAnmOver {
                 id,
@@ -2886,8 +3012,15 @@ impl Gfx {
                 rects,
                 bytes,
             } => {
-                let rgba = decode_over(bytes, base, rects, *w, *h);
-                self.create_texture_fmt(*id, *w, *h, Some(&rgba), wgpu::TextureFormat::Rgba8Unorm);
+                let (rgba, scale) = decode_over(bytes, base, rects, *w, *h);
+                self.create_texture_fmt_scaled(
+                    *id,
+                    *w,
+                    *h,
+                    scale,
+                    Some(&rgba),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
             }
             ResCmd::CaptureScreen { id, label } => self.do_capture_screen(*id, label),
             ResCmd::CaptureRect {
@@ -3173,17 +3306,25 @@ mod tests {
         out.into_inner()
     }
 
-    // Empty sprite rects keep the vanilla pixels; drawn ones are replaced; a partial sheet is placed 1:1.
+    // Empty sprite rects keep the vanilla pixels; drawn ones are replaced; HD sheets keep their native scale;
+    // a partial sheet is placed 1:1.
     #[test]
     fn pack_image_merges_per_sprite() {
         let base: Arc<[u8]> = Arc::from(vec![9u8; 4 * 4 * 4]);
         let rects = [[0, 0, 2, 2], [2, 0, 2, 2], [0, 2, 4, 2]];
         let over = png(4, 4, |x, y| if x >= 2 && y < 2 { [1; 4] } else { [0; 4] });
-        let out = decode_over(&over, &base, &rects, 4, 4);
+        let (out, scale) = decode_over(&over, &base, &rects, 4, 4);
+        assert_eq!(scale, 1);
         let px = |x: usize, y: usize| out[(y * 4 + x) * 4];
         assert_eq!((px(0, 0), px(3, 1), px(1, 3)), (9, 1, 9));
+        let hd = png(8, 8, |x, y| if x >= 4 && y < 4 { [2; 4] } else { [0; 4] });
+        let (out_hd, scale_hd) = decode_over(&hd, &base, &rects, 4, 4);
+        assert_eq!(scale_hd, 2);
+        let px2 = |x: usize, y: usize| out_hd[(y * 8 + x) * 4];
+        assert_eq!((px2(0, 0), px2(5, 2), px2(3, 6)), (9, 2, 9));
         let strip = png(4, 1, |_, _| [5; 4]);
-        let out = decode_over(&strip, &base, &rects, 4, 4);
+        let (out, scale) = decode_over(&strip, &base, &rects, 4, 4);
+        assert_eq!(scale, 1);
         assert_eq!((out[0], out[4 * 4 * 3]), (5, 9));
     }
 

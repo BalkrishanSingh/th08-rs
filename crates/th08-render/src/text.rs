@@ -499,7 +499,11 @@ fn work_size(w: usize, size: usize, k: usize) -> (usize, usize) {
 }
 
 // 10 §6 steps 2–5 over a coverage mask of the work rect: outline, colour, gradient, TRIANGLE 2:1, RGBA w×size.
+// At render scale `k > 1`, keep smooth 8-bit RGBA8 instead of quantising through A1R5G5B5 / A4R4G4B4.
 fn finish(mask: &[u8], color: [u8; 3], w: usize, size: usize, outline: i32, k: usize) -> Vec<u8> {
+    if k > 1 {
+        return finish_hd(mask, color, w, size, outline, k);
+    }
     let o = if outline == -1 { k } else { 2 * k };
     let c0 = 2 * k;
     let (w2, h2) = work_size(w, size, k);
@@ -536,6 +540,99 @@ fn finish(mask: &[u8], color: [u8; 3], w: usize, size: usize, outline: i32, k: u
                 .enumerate()
             {
                 d[k] = (v * 17) as u8;
+            }
+        }
+    }
+    rgba
+}
+
+// High-resolution text path (`k > 1`): smooth 8-bit antialiased outline + fill with the same vertical gradient,
+// premultiplied 2×2 downsample to straight RGBA8 so glyphs stay crisp on HiDPI / Retina screens.
+// Outline offset `(k * 3) / 2` with 4 cardinal taps is intentionally thinner than vanilla's 2×k for clean HiDPI legibility.
+fn finish_hd(
+    mask: &[u8],
+    color: [u8; 3],
+    w: usize,
+    size: usize,
+    outline: i32,
+    k: usize,
+) -> Vec<u8> {
+    let o = if outline == -1 { k } else { (k * 3) / 2 };
+    let c0 = 2 * k;
+    let (w2, h2) = work_size(w, size, k);
+    let mut buf = vec![[0.0f32; 4]; w2 * h2];
+    let edge_offsets = [(c0 + o, c0), (c0 - o, c0), (c0, c0 - o), (c0, c0 + o)];
+    for (dx, dy) in edge_offsets {
+        for y in 0..h2.saturating_sub(dy) {
+            for x in 0..w2.saturating_sub(dx) {
+                let a = f32::from(mask[y * w2 + x]) / 255.0;
+                if a > 0.0 {
+                    let dst = &mut buf[(y + dy) * w2 + x + dx];
+                    dst[3] = (dst[3] + a * (1.0 - dst[3])).min(1.0);
+                }
+            }
+        }
+    }
+    let row = DIB_W * k;
+    let n = (2 * row * h2) as f32;
+    let flag = outline == -1;
+    let (cr, cg, cb) = (
+        f32::from(color[0]) / 255.0,
+        f32::from(color[1]) / 255.0,
+        f32::from(color[2]) / 255.0,
+    );
+    for y in 0..h2.saturating_sub(c0) {
+        for x in 0..w2.saturating_sub(c0) {
+            let a = f32::from(mask[y * w2 + x]) / 255.0;
+            if a > 0.0 {
+                let (dy, dx) = (y + c0, x + c0);
+                let c = (2 * (dy * row + dx)) as f32;
+                let (mut r, mut g, mut b) = (cr, cg, cb);
+                if b > r {
+                    let d = if flag { 4.0 } else { 2.0 };
+                    b -= b * c / n / d;
+                    g -= g * c / n / d;
+                } else if flag {
+                    r -= r * c / n / 4.0;
+                    g -= g * c / n / 4.0;
+                } else {
+                    r -= r * c * 2.0 / n / 3.0;
+                    g -= g * c * 2.0 / n / 3.0;
+                }
+                let dst = &mut buf[dy * w2 + dx];
+                // Premultiplied source-over onto the black outline layer.
+                let inv = 1.0 - a;
+                dst[0] = r * a + dst[0] * inv;
+                dst[1] = g * a + dst[1] * inv;
+                dst[2] = b * a + dst[2] * inv;
+                dst[3] = a + dst[3] * inv;
+            }
+        }
+    }
+    let (ow, oh) = (w * k, size * k);
+    let mut rgba = vec![0u8; ow * oh * 4];
+    for y in 0..oh {
+        for x in 0..w2 / 2 {
+            let mut acc = [0.0f32; 4];
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let px = buf[(y * 2 + sy) * w2 + x * 2 + sx];
+                    for i in 0..4 {
+                        acc[i] += px[i] * 0.25;
+                    }
+                }
+            }
+            let d = &mut rgba[(y * ow + x) * 4..][..4];
+            if acc[3] > 1e-4 {
+                #[expect(
+                    clippy::cast_sign_loss,
+                    reason = "clamped to 0.0..=1.0 before scaling to 0..=255"
+                )]
+                let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                d[0] = ch(acc[0] / acc[3]);
+                d[1] = ch(acc[1] / acc[3]);
+                d[2] = ch(acc[2] / acc[3]);
+                d[3] = ch(acc[3]);
             }
         }
     }

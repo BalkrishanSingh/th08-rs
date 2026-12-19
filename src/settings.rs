@@ -341,6 +341,7 @@ pub struct Settings {
     pub pause_unfocused: bool,
     pub blit: th08_render::gfx::BlitOptions,
     pub render_scale: th08_render::gfx::RenderScale,
+    pub hd_textures: bool,
     pub hitboxes: Hitboxes,
     pub keys: crate::platform::keymap::KeyMap,
     pub pads: crate::platform::padmap::PadMap,
@@ -443,6 +444,7 @@ impl Settings {
                 ..Default::default()
             },
             render_scale: th08_render::gfx::RenderScale::default(),
+            hd_textures: false,
             hitboxes: Hitboxes::Off,
             keys: crate::platform::keymap::KeyMap::default(),
             pads: crate::platform::padmap::PadMap::default(),
@@ -900,32 +902,53 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "render_scale",
         env: "TH08_RENDER_SCALE",
-        kind: Kind::Enum(&["1", "2", "3", "auto"]),
+        kind: Kind::Enum(&["1", "2", "3", "4", "auto"]),
         default: "1",
         group: Group::Display,
         label: "Render resolution",
-        summary: "Draw the game at 1×, 2× or 3× of 640×480",
+        summary: "Draw the game at 1×, 2×, 3× or 4× of 640×480",
         unit: "",
         words: &[
             ("1", "640×480"),
             ("2", "1280×960"),
             ("3", "1920×1440"),
+            ("4", "2560×1920"),
             ("auto", "Fit window"),
         ],
         audience: Audience::Player,
         platforms: Platforms::ALL,
         persist: true,
         live: true,
-        help: "internal resolution: 2× or 3× gives sharper rotated sprites, 3D backgrounds and text on large screens; auto picks the largest that fits the window; 1 is the original picture",
+        help: "internal resolution: 2×–4× gives sharper rotated sprites, 3D backgrounds and text on large screens; auto picks the largest that fits the window; 1 is the original picture",
         set: |s, v| {
             use th08_render::gfx::RenderScale;
             s.render_scale = match v.trim() {
                 "auto" => RenderScale::Auto,
                 n => match n.parse::<u32>() {
-                    Ok(k @ 1..=3) => RenderScale::Fixed(k),
-                    _ => return Err("expected 1, 2, 3 or auto".into()),
+                    Ok(k @ 1..=4) => RenderScale::Fixed(k),
+                    _ => return Err("expected 1, 2, 3, 4 or auto".into()),
                 },
             };
+            Ok(())
+        },
+    },
+    Entry {
+        key: "hd_textures",
+        env: "TH08_HD_TEXTURES",
+        kind: Kind::Bool,
+        default: "off",
+        group: Group::Display,
+        label: "HD textures",
+        summary: "Use upscaled textures from packs/hd when present",
+        unit: "",
+        words: &[],
+        audience: Audience::Player,
+        platforms: Platforms::DESKTOP,
+        persist: true,
+        live: false,
+        help: "mount packs/hd beneath any language pack for crisp high-resolution art and UI; off keeps the original 2004 textures",
+        set: |s, v| {
+            s.hd_textures = parse_bool(v)?;
             Ok(())
         },
     },
@@ -2722,15 +2745,26 @@ impl Settings {
         &self,
         renderer: &mut dyn th08_core::drawlist::Renderer,
     ) -> Option<std::sync::Arc<th08_core::content::Overlay>> {
-        let m = crate::packs::select(self)?;
-        let overlay = m.overlay();
-        if let Some(g) = renderer
-            .as_any_mut()
-            .downcast_mut::<th08_render::gfx::Gfx>()
-        {
-            g.set_pack(m.text);
+        let hd = crate::packs::hd_overlay(self);
+        let mut lang_overlay = None;
+        if let Some(m) = crate::packs::select(self) {
+            lang_overlay = m.overlay();
+            if let Some(g) = renderer
+                .as_any_mut()
+                .downcast_mut::<th08_render::gfx::Gfx>()
+            {
+                g.set_pack(m.text);
+            }
         }
-        overlay
+        match (hd, lang_overlay) {
+            (Some(mut h), Some(l)) => {
+                h.extend(&l);
+                Some(std::sync::Arc::new(h))
+            }
+            (Some(h), None) => Some(std::sync::Arc::new(h)),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        }
     }
 
     // Tools and tests: no devices, scripted / recorded input (`platform::ToolHost`).

@@ -24,6 +24,8 @@ pub mod keymap;
 pub mod overlay;
 pub mod padmap;
 pub mod portmenu;
+pub mod practice;
+pub mod practice_menu;
 pub mod quittitle;
 pub mod safearea;
 pub mod screenshot;
@@ -395,6 +397,8 @@ pub struct AppHost {
     // Practice slow motion was used: score.dat, score.txt and replays are dropped for the rest of the session (the
     // score data in memory keeps the slowed run's records).
     pub no_score_saves: bool,
+    // Suppresses live input polling during headless practice warps.
+    pub suppress_input: bool,
 }
 
 // Files a slowed practice run must not reach.
@@ -425,6 +429,9 @@ impl AppHost {
 
 impl Host for AppHost {
     fn poll_input(&mut self) -> RawInput {
+        if self.suppress_input {
+            return RawInput::default();
+        }
         let mut r = RawInput {
             keys: self.input.poll(),
             ..Default::default()

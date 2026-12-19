@@ -25,7 +25,8 @@ the game: the port reads `th08.dat` and `thbgm.dat` from it.
    pack on your device from your game data; then choose it in **Game text language**.
 
 Android builds come in three channels: `release` (`org.th08.port`) is the one on GitHub; `dev` and `debug` are local
-builds. Details, exact paths and controls: [docs/PLAYING.md](docs/PLAYING.md).
+builds. Details, exact paths and controls: [docs/PLAYING.md](docs/PLAYING.md). Apple Silicon (Metal) fork notes,
+4×/HD textures and standalone `.app` build instructions: [docs/MACOS.md](docs/MACOS.md).
 
 Updates: the launcher says when a newer release is out (once a day at most, can be turned off). On Android,
 [Obtainium](https://github.com/ImranR98/Obtainium) can track the GitHub releases; the Linux AppImage updates itself

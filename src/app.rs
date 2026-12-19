@@ -56,6 +56,10 @@ struct Running {
     volume: Option<th08_audio::audio::VolumeHandle>,
     // "Quit to title" from the port menu: input pulses still to send (quittitle.rs).
     quit: Option<crate::platform::quittitle::Quit>,
+    // In-memory World savestates and instant stage retry (platform/practice.rs).
+    practice: crate::platform::practice::PracticeState,
+    // Active F10 Practice overlay while in `Shell::PortMenu`.
+    practice_menu: Option<crate::platform::practice_menu::PracticeMenu>,
 }
 
 // Replay transport state of a running game (transport.rs); inert while no replay plays.
@@ -181,7 +185,7 @@ impl Focus {
 #[derive(Clone, Copy)]
 struct Display {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    alt: bool,
+    mods: winit::keyboard::ModifiersState,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fullscreen: bool,
 }
@@ -275,6 +279,8 @@ async fn load(source: Source, gfx: Gfx, s: Settings) -> anyhow::Result<Box<Runni
         stats,
         volume: Some(volume),
         quit: None,
+        practice: crate::platform::practice::PracticeState::default(),
+        practice_menu: None,
     }))
 }
 
@@ -436,7 +442,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return el.set_control_flow(flow);
         }
-        if let (Shell::PortMenu(r, m), Some(w)) = (&mut self.shell, &self.window) {
+        if let (Shell::PortMenu(r, m), Some(w)) = (&mut self.shell, &self.window)
+            && r.practice_menu.is_none()
+        {
             m.request_frames(w, gfx(&mut r.ctx).blit_options);
         }
         if matches!(self.shell, Shell::Loading) {
@@ -452,9 +460,29 @@ impl ApplicationHandler<UserEvent> for App {
                 transition::input();
                 return self.resume_game(el);
             }
+            let mut close_practice = false;
             let mut redraw = false;
             for b in h.joystick.take_presses() {
-                redraw |= menu.pad_button(b);
+                if let Some(pm) = &mut r.practice_menu {
+                    match pm.handle_pad(b) {
+                        crate::platform::practice_menu::KeyResult::Ignored => {}
+                        crate::platform::practice_menu::KeyResult::Moved => redraw = true,
+                        crate::platform::practice_menu::KeyResult::Action(act) => {
+                            if apply_practice_choice(r, act) {
+                                close_practice = true;
+                                redraw = true;
+                                break;
+                            }
+                            redraw = true;
+                        }
+                    }
+                } else {
+                    redraw |= menu.pad_button(b);
+                }
+            }
+            if close_practice {
+                transition::input();
+                return self.resume_game(el);
             }
             if redraw {
                 transition::input();
@@ -498,13 +526,13 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let WindowEvent::ModifiersChanged(m) = &ev {
-            self.display.alt = m.state().alt_key();
+            self.display.mods = m.state();
         }
-        // Port-only F11 / Alt+Enter in every state: the one place fullscreen is toggled; the key reaches nothing else.
+        // Port-only F11 / Alt+Enter (and Cmd+Ctrl+F on macOS) in every state.
         #[cfg(not(target_arch = "wasm32"))]
         if let WindowEvent::KeyboardInput { event, .. } = &ev
             && event.state == ElementState::Pressed
-            && is_fullscreen_key(self.display.alt, event.physical_key)
+            && is_fullscreen_key(self.display.mods, event.physical_key)
         {
             if !event.repeat {
                 self.set_fullscreen(!self.display.fullscreen);
@@ -592,7 +620,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             step: None,
             display: Display {
-                alt: false,
+                mods: winit::keyboard::ModifiersState::empty(),
                 fullscreen: s.fullscreen && cfg!(not(target_arch = "wasm32")),
             },
             setup: s,
@@ -1162,6 +1190,7 @@ impl App {
     fn menu_pad_axes(&mut self) {
         let window = self.window().clone();
         if let Shell::PortMenu(r, menu) = &mut self.shell
+            && r.practice_menu.is_none()
             && let Some(h) = r.ctx.host_as::<crate::platform::AppHost>()
             && menu.pad_axes(h.joystick.events.state.axis)
         {
@@ -1178,6 +1207,7 @@ impl App {
         };
         screen.save();
         refresh_overlays(&mut r, screen.opened_with());
+        r.practice_menu = None;
         drop(screen);
         if !self.suspended {
             r.pacer.resume(Instant::now());
@@ -1215,7 +1245,18 @@ impl App {
         }
     }
 
+    fn open_practice_menu(&mut self) {
+        if let Shell::Running(r) = &mut self.shell {
+            r.practice_menu = Some(crate::platform::practice_menu::PracticeMenu::new());
+        }
+        self.open_port_menu();
+    }
+
     fn menu_event(&mut self, el: &ActiveEventLoop, ev: WindowEvent) {
+        if matches!(&self.shell, Shell::PortMenu(r, _) if r.practice_menu.is_some()) {
+            self.practice_menu_event(el, ev);
+            return;
+        }
         let window = self.window().clone();
         let Shell::PortMenu(r, screen) = &mut self.shell else {
             return;
@@ -1308,6 +1349,81 @@ impl App {
         }
     }
 
+    fn practice_menu_event(&mut self, el: &ActiveEventLoop, ev: WindowEvent) {
+        let window = self.window().clone();
+        let Shell::PortMenu(r, screen) = &mut self.shell else {
+            return;
+        };
+        match ev {
+            WindowEvent::CloseRequested => {
+                screen.save();
+                close(r, el);
+            }
+            WindowEvent::Resized(s) => {
+                gfx(&mut r.ctx).resize(s.width, s.height);
+                window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                let size = gfx(&mut r.ctx).surface_size();
+                let scene = r
+                    .practice_menu
+                    .as_mut()
+                    .map(|pm| pm.build_scene(&r.ctx.w, &r.practice, size));
+                if let Some(scene) = scene {
+                    let _ = gfx(&mut r.ctx).present_scene(&scene);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(pm) = &mut r.practice_menu {
+                    pm.cursor = (position.x as f32, position.y as f32);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                let act = r
+                    .practice_menu
+                    .as_mut()
+                    .and_then(|pm| pm.handle_click(pm.cursor.0, pm.cursor.1));
+                if let Some(act) = act {
+                    if apply_practice_choice(r, act) {
+                        self.resume_game(el);
+                    } else {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && !event.repeat =>
+            {
+                if let PhysicalKey::Code(KeyCode::F1) = event.physical_key {
+                    r.practice_menu = None;
+                    screen.no_saves = no_score_saves(r);
+                    window.request_redraw();
+                } else if let PhysicalKey::Code(k) = event.physical_key {
+                    let shift = self.display.mods.shift_key();
+                    let res = r.practice_menu.as_mut().map(|pm| pm.handle_key(k, shift));
+                    match res {
+                        Some(crate::platform::practice_menu::KeyResult::Moved) => {
+                            window.request_redraw();
+                        }
+                        Some(crate::platform::practice_menu::KeyResult::Action(act)) => {
+                            if apply_practice_choice(r, act) {
+                                self.resume_game(el);
+                            } else {
+                                window.request_redraw();
+                            }
+                        }
+                        Some(crate::platform::practice_menu::KeyResult::Ignored) | None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn game_event_inner(&mut self, el: &ActiveEventLoop, ev: WindowEvent) {
         let window = self.window().clone();
         let Shell::Running(r) = &mut self.shell else {
@@ -1356,15 +1472,14 @@ impl App {
                     transport_act(r, a, Instant::now());
                 }
             }
-            // Port-only hitbox viewer and screenshot keys: the press does not reach the game.
+            // Port-only hitbox viewer, screenshot, savestate and instant retry keys.
             WindowEvent::KeyboardInput { event, .. } if port_key(event.physical_key).is_some() => {
-                if event.state == ElementState::Pressed && !event.repeat {
-                    match port_key(event.physical_key) {
-                        Some(SCREENSHOT_KEY) => game_screenshot(r, &window),
-                        _ => {
-                            crate::platform::hitbox::cycle(gfx(&mut r.ctx));
-                        }
-                    }
+                if event.state == ElementState::Pressed
+                    && !event.repeat
+                    && let Some(key) = port_key(event.physical_key)
+                    && handle_port_key(r, &window, key)
+                {
+                    self.open_practice_menu();
                 }
             }
             // Android Back (button, gesture, a pad's Back key): one X pulse in menus, one Esc pulse in play and in the
@@ -1619,9 +1734,9 @@ fn close(r: &mut Running, el: &ActiveEventLoop) {
     el.exit();
 }
 
-// The score.dat bytes written at a window close (None: tool runs write nothing).
+// The score.dat bytes written at a window close (None: tool runs or disabled saves write nothing).
 fn close_save(r: &mut Running) -> Option<Vec<u8>> {
-    if r.settings.is_tool_run() {
+    if r.settings.is_tool_run() || no_score_saves(r) {
         return None;
     }
     let bytes = r.ctx.save_from_clone();
@@ -1810,7 +1925,21 @@ fn logic_frames(r: &mut Running, n: u32, frozen: bool, touch: bool) -> Option<Fr
             }
         }
         quit_step(r);
+        let prev_deaths = r.ctx.w.player.as_ref().map(|p| p.stats.deaths);
         let flow = if frozen { Flow::Continue } else { r.ctx.calc() };
+        if !frozen {
+            let died = prev_deaths
+                .is_some_and(|d| r.ctx.w.player.as_ref().is_some_and(|p| p.stats.deaths > d));
+            if died && r.practice.auto_retry {
+                if let Ok(m) = r.practice.retry_after_hit(&mut r.ctx.w) {
+                    mark_no_saves(r);
+                    r.toast = Some((m, Instant::now() + TOAST));
+                    r.held_dirty = true;
+                }
+            } else {
+                r.practice.observe(&r.ctx.w);
+            }
+        }
         if !frozen && let Some(st) = &mut r.stats {
             st.frame(&r.ctx.w);
         }
@@ -2029,12 +2158,117 @@ fn strip_hit(r: &Running, x: f32, y: f32) -> Option<Transp> {
 // Port-only screenshot key.
 const SCREENSHOT_KEY: KeyCode = KeyCode::F12;
 
-// The in-game hitbox viewer and screenshot keys.
+// The in-game hitbox viewer, screenshot, savestate and instant retry keys.
 fn port_key(k: PhysicalKey) -> Option<KeyCode> {
+    use crate::platform::practice::{LOAD_KEY, MENU_KEY, RETRY_KEY, SAVE_KEY};
     match k {
-        PhysicalKey::Code(c) if c == SCREENSHOT_KEY || c == crate::platform::hitbox::KEY => Some(c),
+        PhysicalKey::Code(c)
+            if c == SCREENSHOT_KEY
+                || c == crate::platform::hitbox::KEY
+                || c == SAVE_KEY
+                || c == LOAD_KEY
+                || c == RETRY_KEY
+                || c == MENU_KEY =>
+        {
+            Some(c)
+        }
         _ => None,
     }
+}
+
+// Returns true if the caller should resume the game (`PracticeAction::Close`).
+fn apply_practice_choice(
+    r: &mut Running,
+    act: crate::platform::practice_menu::PracticeAction,
+) -> bool {
+    if act == crate::platform::practice_menu::PracticeAction::Close {
+        return true;
+    }
+    run_practice_action(r, act);
+    false
+}
+
+fn run_practice_action(r: &mut Running, act: crate::platform::practice_menu::PracticeAction) {
+    use crate::platform::practice_menu::{PracticeAction, apply_action};
+    let mut pm = r.practice_menu.take();
+    let res = apply_action(act, &mut r.ctx, &mut r.practice);
+    let mutates = !matches!(
+        act,
+        PracticeAction::Close | PracticeAction::SaveState | PracticeAction::ToggleAutoRetry
+    );
+    if let Some(res) = res {
+        let msg = match res {
+            Ok(m) => {
+                if mutates {
+                    mark_no_saves(r);
+                }
+                m
+            }
+            Err(e) => e.to_string(),
+        };
+        if let Some(m) = &mut pm {
+            m.status = Some(msg.clone());
+        }
+        practice_toast(r, msg);
+    }
+    r.practice_menu = pm;
+    r.held_dirty = true;
+}
+
+// Returns true when `MENU_KEY` should open the practice menu overlay.
+fn handle_port_key(r: &mut Running, window: &Window, key: KeyCode) -> bool {
+    match key {
+        SCREENSHOT_KEY => game_screenshot(r, window),
+        crate::platform::practice::SAVE_KEY => practice_save(r),
+        crate::platform::practice::LOAD_KEY => practice_load(r, false),
+        crate::platform::practice::RETRY_KEY => practice_load(r, true),
+        crate::platform::practice::MENU_KEY => {
+            return crate::platform::practice::PracticeState::playable(&r.ctx.w);
+        }
+        _ => {
+            crate::platform::hitbox::cycle(gfx(&mut r.ctx));
+        }
+    }
+    false
+}
+
+fn mark_no_saves(r: &mut Running) {
+    r.ctx.w.game.persist = false;
+    r.ctx.core.replay_save = None;
+    if let Some(h) = r.ctx.host_as::<crate::platform::AppHost>() {
+        h.no_score_saves = true;
+    }
+}
+
+fn practice_toast(r: &mut Running, msg: String) {
+    log::info!("practice: {msg}");
+    r.toast = Some((msg, Instant::now() + TOAST));
+    r.held_dirty = true;
+}
+
+fn practice_save(r: &mut Running) {
+    let msg = match r.practice.save(&r.ctx.w) {
+        Ok(m) => m,
+        Err(e) => e.to_string(),
+    };
+    practice_toast(r, msg);
+}
+
+fn practice_load(r: &mut Running, retry: bool) {
+    let res = if retry {
+        r.practice.restart_stage(&mut r.ctx.w)
+    } else {
+        r.practice.load(&mut r.ctx.w)
+    };
+    let msg = match res {
+        Ok(m) => {
+            mark_no_saves(r);
+            r.wake = Some(Instant::now());
+            m
+        }
+        Err(e) => e.to_string(),
+    };
+    practice_toast(r, msg);
 }
 
 // Starts a screenshot of the last rendered frame (640×480, or the window size with `screenshot_size = window`).
@@ -2249,12 +2483,15 @@ fn message_box(msg: &str) {
     let _ = msg;
 }
 
-// Port-only fullscreen toggle keys: F11, or Enter / keypad Enter with Alt held.
+// Port-only fullscreen toggle keys: F11, Enter / keypad Enter with Alt, or Cmd+Ctrl+F on macOS.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_fullscreen_key(alt: bool, key: PhysicalKey) -> bool {
+fn is_fullscreen_key(mods: winit::keyboard::ModifiersState, key: PhysicalKey) -> bool {
     match key {
         PhysicalKey::Code(KeyCode::F11) => true,
-        PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => alt,
+        PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => mods.alt_key(),
+        PhysicalKey::Code(KeyCode::KeyF) if cfg!(target_os = "macos") => {
+            mods.super_key() && mods.control_key()
+        }
         _ => false,
     }
 }
@@ -2487,6 +2724,8 @@ mod tests {
             stats: None,
             volume: None,
             quit: None,
+            practice: crate::platform::practice::PracticeState::default(),
+            practice_menu: None,
         })
     }
 
@@ -2531,6 +2770,8 @@ mod tests {
             stats: None,
             volume: None,
             quit: None,
+            practice: crate::platform::practice::PracticeState::default(),
+            practice_menu: None,
         };
         for _ in 0..300 {
             r.ctx.calc();
@@ -2606,6 +2847,8 @@ mod tests {
             stats: None,
             volume: None,
             quit: None,
+            practice: crate::platform::practice::PracticeState::default(),
+            practice_menu: None,
         };
         (r, saves)
     }

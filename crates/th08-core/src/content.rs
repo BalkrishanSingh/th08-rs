@@ -326,6 +326,14 @@ impl Overlay {
     fn file(&self, name: &str) -> Option<Arc<[u8]>> {
         self.files.get(&name.to_ascii_lowercase()).cloned()
     }
+
+    // Layers `other` over `self` so localized packs override base HD sheets per key.
+    pub fn extend(&mut self, other: &Self) {
+        self.chunks
+            .extend(other.chunks.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.files
+            .extend(other.files.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
 }
 
 // `data/` prefix dropped: thcrap's `data/text/stg1txt.png` and the chunk name `data/text/stg1txt.png` share a key.

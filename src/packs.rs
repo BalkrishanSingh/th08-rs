@@ -28,6 +28,64 @@ impl Mounted {
     }
 }
 
+// Metadata and docs never mounted as game assets.
+fn is_metadata_file(lower: &str) -> bool {
+    let base = lower.rsplit('/').next().unwrap_or(lower);
+    lower == "pack.toml"
+        || ["attribution", "license", "readme", "copying"]
+            .iter()
+            .any(|m| base.starts_with(m))
+}
+
+// Optional base HD texture pack (`packs/hd`), mounted beneath any language pack when `hd_textures` is enabled.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn hd_overlay(s: &Settings) -> Option<Overlay> {
+    if !s.hd_textures || s.hermetic {
+        return None;
+    }
+    let path = pack_dirs(s)
+        .into_iter()
+        .flat_map(|d| [d.join("hd"), d.join("hd.zip")])
+        .find(|p| p.exists())?;
+    let files = match read_files(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            log::warn!("hd pack {}: {e:#}", path.display());
+            return None;
+        }
+    };
+    let mut overlay = Overlay::default();
+    for (rel, bytes) in files {
+        let lower = rel.to_ascii_lowercase();
+        if is_metadata_file(&lower)
+            || lower.starts_with("text/")
+            // Skip upscaled small dialogue/title glyphs even without a language pack (upscalers smear them).
+            || lower.starts_with("images/text/")
+            || lower.starts_with("images/data/text/")
+            || lower.starts_with("fonts/")
+        {
+            continue;
+        }
+        if let Err(e) = overlay.add(&rel, bytes) {
+            log::warn!("hd pack {rel}: {e}");
+        }
+    }
+    if overlay.is_empty() {
+        return None;
+    }
+    log::info!(
+        "hd pack {} mounted: {} images",
+        path.display(),
+        overlay.len()
+    );
+    Some(overlay)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn hd_overlay(_: &Settings) -> Option<Overlay> {
+    None
+}
+
 // The pack this run shows: the `pack` setting (a path, or an id in the pack folders), else the first pack whose
 // `language` is the game text language (`game_text`, `follow` = `language`); none for Japanese, the original.
 #[cfg(not(target_arch = "wasm32"))]
@@ -238,16 +296,26 @@ fn pack_entries(d: &std::path::Path) -> Vec<std::path::PathBuf> {
     entries
 }
 
-// `<config folder>/packs` (downloaded by a settings screen), then `<game folder>/packs` (bundled): the order that
-// breaks a revision tie in `find_language`.
+// `<config folder>/packs` (downloaded by a settings screen), then `<game folder>/packs` (bundled),
+// plus `Contents/Resources/packs` inside a macOS `.app` bundle.
 #[cfg(not(target_arch = "wasm32"))]
 fn pack_dirs(s: &Settings) -> Vec<std::path::PathBuf> {
-    s.dirs
+    let mut dirs: Vec<std::path::PathBuf> = s
+        .dirs
         .config
         .iter()
         .chain(s.game_dir.iter())
         .map(|d| d.join("packs"))
-        .collect()
+        .collect();
+    #[cfg(target_os = "macos")]
+    if let Some(res) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(|c| c.join("Resources/packs")))
+        && res.is_dir()
+    {
+        dirs.push(res);
+    }
+    dirs
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -502,11 +570,7 @@ pub fn mount(files: &[(String, Vec<u8>)], fallback_id: &str) -> anyhow::Result<M
     for (path, bytes) in files {
         let lower = path.to_ascii_lowercase();
         let base = lower.rsplit('/').next().unwrap_or(&lower);
-        if lower == "pack.toml"
-            || ["attribution", "license", "readme", "copying"]
-                .iter()
-                .any(|m| base.starts_with(m))
-        {
+        if is_metadata_file(&lower) {
             continue;
         }
         if let Some(rest) = lower.strip_prefix("text/") {
